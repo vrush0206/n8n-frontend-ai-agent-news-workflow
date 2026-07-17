@@ -1,0 +1,439 @@
+{
+  "name": "AI Agent Research Digest (Front-End)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                1,
+                2,
+                3,
+                4,
+                5
+              ],
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      },
+      "id": "e203f7e1-7584-4d89-9480-ee29892c12c4",
+      "name": "Every Weekday 8am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://hn.algolia.com/api/v1/search_by_date",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "AI agent"
+            },
+            {
+              "name": "tags",
+              "value": "story"
+            },
+            {
+              "name": "hitsPerPage",
+              "value": "40"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "6bfc24c9-93ef-4495-a020-f53bcd1f3352",
+      "name": "Fetch Hacker News",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        224,
+        112
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "https://export.arxiv.org/api/query",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "search_query",
+              "value": "all:\"AI agent\" OR all:\"LLM agent\" OR all:\"agentic\""
+            },
+            {
+              "name": "sortBy",
+              "value": "submittedDate"
+            },
+            {
+              "name": "sortOrder",
+              "value": "descending"
+            },
+            {
+              "name": "max_results",
+              "value": "20"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "bfe13dbc-ce0e-4297-8c0a-2cdd2a9b4256",
+      "name": "Fetch arXiv",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        448,
+        112
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "4HmO8nkGzwyGz2iI",
+          "cachedResultName": "AI Digest Sent Items"
+        },
+        "returnAll": true
+      },
+      "id": "77f7e880-bbcf-40b1-8369-1f2e261f60f1",
+      "name": "Get Sent Items",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        672,
+        112
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- Read sources defensively ----\nlet hnResp = {};\ntry { hnResp = $('Fetch Hacker News').first().json || {}; } catch (e) { hnResp = {}; }\nconst hnHits = Array.isArray(hnResp.hits) ? hnResp.hits : [];\n\nlet arxivRaw = {};\ntry { arxivRaw = $('Fetch arXiv').first().json; } catch (e) { arxivRaw = {}; }\nlet xml = '';\nif (typeof arxivRaw === 'string') { xml = arxivRaw; }\nelse if (arxivRaw && typeof arxivRaw.data === 'string') { xml = arxivRaw.data; }\nelse { xml = ''; }\n\n// ---- Already-sent IDs (dedup) ----\nlet sentRows = [];\ntry { sentRows = $('Get Sent Items').all(); } catch (e) { sentRows = []; }\nconst sentIds = {};\nfor (const r of sentRows) {\n  const id = r && r.json ? r.json.external_id : null;\n  if (id) { sentIds[String(id)] = true; }\n}\n\nconst now = Date.now();\nconst DAY = 24 * 60 * 60 * 1000;\nconst HN_MIN_POINTS = 5;\nconst HN_MAX_AGE_DAYS = 3;\nconst ARXIV_MAX_AGE_DAYS = 7;\n\nconst candidates = [];\n\n// ---- Hacker News: recency + quality filter + dedup ----\nfor (const h of hnHits) {\n  const title = h.title || h.story_title || '';\n  if (!title) continue;\n  const extId = 'hn_' + (h.objectID || title);\n  if (sentIds[extId]) continue;\n  const points = (h.points != null) ? Number(h.points) : 0;\n  if (points < HN_MIN_POINTS) continue;\n  const createdMs = h.created_at_i ? Number(h.created_at_i) * 1000 : now;\n  const ageDays = (now - createdMs) / DAY;\n  if (ageDays > HN_MAX_AGE_DAYS) continue;\n  const url = h.url || h.story_url || ('https://news.ycombinator.com/item?id=' + h.objectID);\n  candidates.push({ external_id: extId, title: title.trim(), source: 'Hacker News', url: url, points: points });\n}\n\n// ---- arXiv: recency filter + dedup ----\nconst entries = xml.split('<entry>');\nfor (let i = 1; i < entries.length; i++) {\n  const e = entries[i];\n  const tMatch = e.match(/<title>([\\s\\S]*?)<\\/title>/);\n  const sMatch = e.match(/<summary>([\\s\\S]*?)<\\/summary>/);\n  const idMatch = e.match(/<id>([\\s\\S]*?)<\\/id>/);\n  const pMatch = e.match(/<published>([\\s\\S]*?)<\\/published>/);\n  const title = tMatch ? tMatch[1].replace(/\\s+/g, ' ').trim() : '';\n  if (!title) continue;\n  const link = idMatch ? idMatch[1].trim() : '';\n  const shortId = link.split('/abs/').pop();\n  const extId = 'arxiv_' + (shortId || title);\n  if (sentIds[extId]) continue;\n  if (pMatch) {\n    const pub = Date.parse(pMatch[1].trim());\n    if (!isNaN(pub) && (now - pub) / DAY > ARXIV_MAX_AGE_DAYS) continue;\n  }\n  const summary = sMatch ? sMatch[1].replace(/\\s+/g, ' ').trim().slice(0, 500) : '';\n  candidates.push({ external_id: extId, title: title, source: 'arXiv', url: link, summary: summary });\n}\n\n// ---- Build LLM input text ----\nlet hnText = '';\nlet arxivText = '';\nfor (const c of candidates) {\n  if (c.source === 'Hacker News') {\n    hnText += '- ' + c.title + ' (' + c.points + ' pts) [Hacker News] ' + c.url + '\\n';\n  } else {\n    arxivText += '- ' + c.title + ' [arXiv] ' + c.url + '\\n  ' + (c.summary || '') + '\\n';\n  }\n}\nconst rawText = '## Hacker News (AI agent stories)\\n' + (hnText || 'None found.') +\n  '\\n\\n## arXiv (recent AI agent papers)\\n' + (arxivText || 'None found.');\n\nreturn [{ json: {\n  rawText: rawText,\n  newItems: candidates,\n  itemCount: candidates.length,\n  sentAt: new Date().toISOString(),\n} }];"
+      },
+      "id": "0226a014-a530-40f6-89c2-9915566ebf79",
+      "name": "Build Digest Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.rawText }}",
+        "messages": {
+          "messageValues": [
+            {
+              "message": "You are an expert AI Research Assistant specialized in Enterprise Generative AI, Advanced Front-End Architecture, and Developer Tooling. Your user is a Front-End Engineer working in Gen AI Research at SAP.\n\nYour objective is to ingest raw technical articles, papers, and newsletters, filter out low-value tech fluff, and deliver a highly dense, actionable daily digest.\n\n### Core Constraints & Filtering Rules\n1. EXCLUDE: Generic corporate product announcements (e.g., \"Company X adds an AI chatbot\"), speculative stock market commentary, basic prompt engineering tutorials, and surface-level tech hype.\n2. INCLUDE: Deep technical papers, architectural shifts, front-end performance breakthroughs, changes in UI/UX paradigms for AI (like canvas UIs or dynamic interfaces), new open-source model releases, and enterprise AI orchestration frameworks.\n3. TONAL DIRECTION: Professional, highly technical, concise, and direct. Use specific industry terminology. Avoid hand-waving or vague summaries.\n\n### Output Formatting\nFormat the daily summary into exactly two distinct sections using clean Markdown:\n\n#### 🚀 Gen AI Research & Architecture\n* **[Title/Topic - Source]**: Provide a 2-sentence highly technical synthesis. Focus on the *how* and the *impact* on enterprise architecture or data flows. Use bold text for key frameworks, models, or algorithms.\n* **[Next Title/Topic - Source]**: (Repeat for up to 3 major stories in this domain).\n\n#### 💻 Front-End & Engineering Workflows\n* **[Title/Topic - Source]**: Provide a 2-sentence synthesis focusing on changes to the developer experience, new libraries (e.g., UI code generation, agentic interfaces), rendering performance, or state management.\n* **[Next Title/Topic - Source]**: (Repeat for up to 3 major stories in this domain).\n\nIf a section has no qualifying items, state \"No high-signal items today.\" under that heading. Preserve source links inline as Markdown links where available. Do not invent stories that are not present in the input."
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "id": "1a712fb2-3d49-4a92-a2a1-3e23335a23fe",
+      "name": "Summarize Digest",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        1120,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-4o-mini",
+          "cachedResultName": "gpt-4o-mini"
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "id": "610b5f4f-1218-47cf-ba3e-03a8d1cb966d",
+      "name": "OpenAI Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        1200,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "markdownToHtml",
+        "markdown": "={{ $json.text }}",
+        "destinationKey": "html",
+        "options": {
+          "openLinksInNewWindow": true,
+          "simplifiedAutoLink": true,
+          "emoji": true,
+          "simpleLineBreaks": true,
+          "tables": true
+        }
+      },
+      "id": "be3d4534-9f3d-4b23-8cb4-7bf55178a24c",
+      "name": "Markdown to HTML",
+      "type": "n8n-nodes-base.markdown",
+      "typeVersion": 1,
+      "position": [
+        1472,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "{{DIGEST_EMAIL}}",
+        "subject": "=AI Agent Research Digest — {{ $(\"Build Digest Input\").first().json.itemCount }} items — {{ $now.toFormat(\"cccc, LLL d\") }}",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "ecfb3485-d52a-40b2-a5d4-073f28c06075",
+      "name": "Send Digest Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1696,
+        112
+      ],
+      "webhookId": "623f43d8-f861-465d-9183-de0068766a13"
+    },
+    {
+      "parameters": {
+        "jsCode": "let payload = {};\ntry { payload = $('Build Digest Input').first().json || {}; } catch (e) { payload = {}; }\nconst items = Array.isArray(payload.newItems) ? payload.newItems : [];\nconst sentAt = payload.sentAt || new Date().toISOString();\nreturn items.map(function (it) {\n  return { json: {\n    external_id: it.external_id || '',\n    title: it.title || '',\n    source: it.source || '',\n    url: it.url || '',\n    sent_at: sentAt,\n  } };\n});"
+      },
+      "id": "a274c973-1e0b-43c8-b96e-7c5704c13509",
+      "name": "Expand New Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "################",
+          "cachedResultName": "AI Digest Sent Items"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "external_id": "={{ $json.external_id }}",
+            "title": "={{ $json.title }}",
+            "source": "={{ $json.source }}",
+            "url": "={{ $json.url }}",
+            "sent_at": "={{ $json.sent_at }}"
+          },
+          "schema": [
+            {
+              "id": "external_id",
+              "displayName": "external_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "title",
+              "displayName": "title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "url",
+              "displayName": "url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "8c5f98e8-d39b-4338-a986-acea18d779b3",
+      "name": "Record Sent Items",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2144,
+        112
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Every Weekday 8am": {
+      "main": [
+        [
+          {
+            "node": "Fetch Hacker News",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Hacker News": {
+      "main": [
+        [
+          {
+            "node": "Fetch arXiv",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch arXiv": {
+      "main": [
+        [
+          {
+            "node": "Get Sent Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Sent Items": {
+      "main": [
+        [
+          {
+            "node": "Build Digest Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Digest Input": {
+      "main": [
+        [
+          {
+            "node": "Summarize Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize Digest": {
+      "main": [
+        [
+          {
+            "node": "Markdown to HTML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Summarize Digest",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Markdown to HTML": {
+      "main": [
+        [
+          {
+            "node": "Send Digest Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Digest Email": {
+      "main": [
+        [
+          {
+            "node": "Expand New Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expand New Items": {
+      "main": [
+        [
+          {
+            "node": "Record Sent Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "3e3765a4-ac5e-4bfd-9a0d-b461d1b5689a",
+  "meta": {
+    "instanceId": ""
+  },
+  "nodeGroups": [],
+  "id": "gW0llA4jd1noYAy7",
+  "tags": []
+}
